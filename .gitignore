@@ -1,0 +1,22 @@
+# 本地维护解包源码（通过 python tools/chm_tool.py unpack 从最新 CHM 秒级生成）
+CHM源码/
+
+# 本地编译自动备份目录
+backups/
+
+# Python 缓存与虚拟环境
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.pytest_cache/
+
+# 系统与编辑器临时文件
+.DS_Store
+Thumbs.db
+desktop.ini
+*.tmp
+*.bak
+*.swp
+*.chw

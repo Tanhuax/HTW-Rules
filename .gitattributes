@@ -1,0 +1,13 @@
+# 文本文件统一使用 LF 换行
+* text=auto
+*.md text eol=lf
+*.tsv text eol=lf
+*.py text eol=lf
+*.txt text eol=lf
+.gitignore text eol=lf
+.gitattributes text eol=lf
+
+# 二进制文件（禁止文本转换与换行修改）
+*.chm binary
+*.exe binary
+*.dll binary

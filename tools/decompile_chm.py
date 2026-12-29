@@ -68,11 +68,25 @@ PRICE_LINE_RE = re.compile(
 # 不应作为独立词条标题的前缀词
 NON_ENTRY_PREFIX_RE = re.compile(
     r"^(?:——|--|—|-|•|·|\*|\d+[.、)）:：点级层]|"
-    r"价格|兑换价格|支线|前提|使用前提|学习前提|强化要求|强化前提|前置|"
-    r"强化等级|部位|特性|本质|类型|重量|体积|射程|弹药|装填|耐久|材质|材料|"
-    r"常态威能|随意威能|遭遇威能|每日威能|特殊威能|主动威能|被动威能|附魔威能|核心威能|"
+    r"价格|兑换价格|购买价格|支线价格|费用|支线|"
+    r"前提|使用前提|学习前提|习得前提|兑换前提|购买前提|强化前提|前置|"
+    r"要求[：:]|使用要求|学习要求|习得要求|兑换要求|购买要求|强化要求|需求[：:]|"
+    r"强化等级|部位|特性|本质|类型|种类|重量|体积|射程|弹药|装填|耐久|材质|材料|主材料|魔药的主材料|辅助材料|"
+    r"常态威能|随意威能|遭遇威能|每日威能|特殊威能|主动威能|被动威能|附魔威能|核心威能|维持[：:]|启动[：:]|"
     r"上品|极品|仙品|下品|中品|完美|"
-    r"注[：:]|备注[：:]|说明[：:]|效果[：:]|条件[：:]|限制[：:]|施法|炼丹时间)"
+    r"消化[：:]|扮演[：:]|扮演守则[：:]|仪式[：:]|熟练度\d+|"
+    r"注[：:]|备注[：:]|说明[：:]|效果[：:]|条件[：:]|限制[：:]|施法|炼丹时间|支付|"
+    r"[A-Za-z]\s*为|"
+    r"(?:若|如果|当你|你可以|你获得|你拥有|你的|你每|上述|持续|服用|每轮|每刹那|每次|"
+    r"本(?:威能|法术|功法|技能|物品|效果|血统|丹药|装备|武器|防具|载具|次|轮|刹那)|"
+    r"此(?:威能|法术|功法|技能|物品|效果|丹药|外|时|前|后)|"
+    r"该(?:威能|法术|功法|技能|物品|效果|模块|生物|武器|防具|装备|丹药)|"
+    r"在(?:这|本|此|使用|进行|战斗|攻击|移动|计算)))"
+)
+
+# 行内包含这些特征时也绝非词条标题（如「吟唱获得1次提升鉴定」「天魔功强化等级6：...」）
+NON_ENTRY_CONTENT_RE = re.compile(
+    r"(?:获得\d+次提升|提升鉴定|强化等级\d+\s*[：:]|无法叠加|持续\d+)"
 )
 
 GRADE_BUCKET_RE = re.compile(
@@ -279,7 +293,13 @@ def dom_to_md(node: Tag, in_table: bool = False) -> str:
             continue
 
         tag_name = child.name.lower() if child.name else ""
-        if tag_name in ("script", "style", "xml", "head", "meta", "link", "title") or ":" in tag_name:
+        if tag_name in ("script", "style", "xml", "head", "meta", "link", "title"):
+            continue
+        if ":" in tag_name:
+            # Word 导出的 <o:p> 等命名空间标签可能包裹真实正文，保留子节点仅去外层标签；
+            # 跳过纯 Office 元数据标签（如 w:worddocument、o:smarttagtype 等）
+            if tag_name in ("o:p", "st1:chsdate", "st1:chmetcnv", "st1:place", "st1:personname"):
+                parts.append(dom_to_md(child, in_table=in_table))
             continue
 
         cid = (child.get("id") or "").lower()
@@ -421,15 +441,51 @@ def extract_single_node_price(lines: List[str], node_title: str) -> str:
     return ""
 
 
+def is_valid_subentry_title(plain: str) -> bool:
+    """判断一行纯文本是否可能是独立词条标题（而非前提/要求/说明/句子）。"""
+    if not plain or len(plain) > 30:
+        return False
+    if plain.startswith("|"):
+        return False
+    if plain.endswith(("。", "！", "？", "；", "，", "：", ":", ".")):
+        return False
+    # 含有句内逗号/句号/分号的行几乎都是风味句或效果句，而非词条名
+    if any(ch in plain for ch in ("，", "。", "；")):
+        return False
+    # 整行被引号包裹的通常是台词/咒语风味句（如「“盔甲护身！”」）
+    if len(plain) >= 2 and plain[0] in ('"', "“", "‘", "「", "『") and plain[-1] in ('"', "”", "’", "」", "』"):
+        return False
+    if NON_ENTRY_PREFIX_RE.match(plain) or NON_ENTRY_CONTENT_RE.search(plain):
+        return False
+    return True
+
+
+def is_intervening_meta_or_flavor(plain: str) -> bool:
+    """判断一行是否可出现在『词条标题』与『价格：...』之间（如风味描述、使用要求、提升说明）。"""
+    if not plain:
+        return True
+    if plain.startswith("|"):
+        return False
+    if NON_ENTRY_PREFIX_RE.match(plain) or NON_ENTRY_CONTENT_RE.search(plain):
+        return True
+    if any(ch in plain for ch in ("，", "。", "；")) or plain.endswith(("！", "？", "”", "」", ".")) or len(plain) > 30:
+        return True
+    if len(plain) >= 2 and plain[0] in ('"', "“", "‘", "「", "『") and plain[-1] in ('"', "”", "’", "」", "』"):
+        return True
+    return False
+
+
 def process_leaf_entries(
     md_text: str,
     node: HHCNode,
     sub_heading_prefix: str,
+    allow_single_sub: bool = False,
 ) -> Tuple[str, str, List[SubEntry]]:
     """
-    判断叶子页面是「单资源页」还是「分级合集页（如 A级法术 / A级）」：
-    - 若为合集页且识别到多个带价格的独立词条，将其标题行提升为 Markdown 子标题（如 ### 迷宫术），并返回词条列表供 _CATALOG.tsv 索引。
-    - 若为单资源页，返回自身价格。
+    识别页面内的独立子词条（采用「价格行锚定向上唯一回溯」策略，避免同一价格行重复误切）：
+    - Style 1：行内「词条名：A+4000」
+    - Style 2：以「价格：...」为锚点，向上跳过可选的风味句与使用要求/前提行，定位唯一词条标题；
+      若向上找不到子词条标题（如正文开头的风味句 + 价格行），则视为页面自身价格 own_price。
     """
     if not md_text:
         return md_text, "", []
@@ -441,69 +497,131 @@ def process_leaf_entries(
     if top_sec == "基础规则":
         return md_text, "", []
 
-    # 扫描页内候选独立词条起始行
-    candidates: List[Tuple[int, str, str]] = []  # (line_idx, entry_name, price)
     n_lines = len(lines)
+    candidates_by_idx: Dict[int, Tuple[str, str]] = {}  # title_line_idx -> (entry_name, price)
+    claimed_lines: set = set()  # 已被占用的标题行或价格行
 
+    # 1. 样式 1：迷宫术：A+4000
     for i, raw_ln in enumerate(lines):
         plain = clean_plain_line(raw_ln)
-        if not plain or len(plain) > 42:
+        if not plain or len(plain) > 42 or plain.startswith("|"):
             continue
-        if plain.startswith("|"):
+        if NON_ENTRY_PREFIX_RE.match(plain) or NON_ENTRY_CONTENT_RE.search(plain):
             continue
-        if NON_ENTRY_PREFIX_RE.match(plain):
-            continue
-
-        # 样式 1：迷宫术：A+4000
         m1 = INLINE_TITLE_PRICE_RE.match(plain)
         if m1:
             ename = m1.group(1).strip()
             eprice = m1.group(2).strip()
-            if not NON_ENTRY_PREFIX_RE.match(ename) and len(ename) <= 28:
-                candidates.append((i, ename, eprice))
-                continue
+            if (
+                ename
+                and len(ename) <= 28
+                and not NON_ENTRY_PREFIX_RE.match(ename)
+                and not NON_ENTRY_CONTENT_RE.search(ename)
+            ):
+                candidates_by_idx[i] = (ename, eprice)
+                claimed_lines.add(i)
 
-        # 样式 2：独立短标题行，且在后续 1~3 个非空行内出现「价格：...」
-        if len(plain) <= 30 and not plain.endswith(("。", "！", "？", "；", "，", "：", ":")):
-            # 要求在段落开头（i == 0 或前一行是空行，或前一行是句号结尾且当前行极短）
-            is_para_start = (i == 0) or (not lines[i - 1].strip()) or lines[i - 1].strip().endswith("。")
-            if not is_para_start:
-                continue
+    # 2. 样式 2：以每条「价格：...」为锚点向上回溯唯一标题
+    own_price_from_preamble = ""
+    for j, raw_ln in enumerate(lines):
+        if j in claimed_lines:
+            continue
+        pj = clean_plain_line(raw_ln)
+        mp = PRICE_LINE_RE.match(pj)
+        if not mp:
+            continue
+        price_val = mp.group(1).strip()
+        claimed_lines.add(j)
 
-            found_price = ""
-            non_empty_seen = 0
-            for j in range(i + 1, min(n_lines, i + 6)):
-                pj = clean_plain_line(lines[j])
-                if not pj:
-                    # 遇到空行继续看一行，但若已看过 2 行则停止
-                    if non_empty_seen >= 2:
-                        break
+        found_idx: Optional[int] = None
+        found_title = ""
+        fallback_idx: Optional[int] = None
+        fallback_title = ""
+        non_empty_seen = 0
+        intervening_flavor_seen = 0
+
+        for i in range(j - 1, max(-1, j - 8), -1):
+            if i in claimed_lines:
+                break
+            pi = clean_plain_line(lines[i])
+            if not pi:
+                # 若已经找到了合法标题候选，遇到空行即停止，不跨段落上溯
+                if found_idx is not None or fallback_idx is not None or intervening_flavor_seen >= 2:
+                    break
+                continue
+            if pi.startswith("|") or PRICE_LINE_RE.match(pi) or INLINE_TITLE_PRICE_RE.match(pi):
+                break
+            non_empty_seen += 1
+            if non_empty_seen > 4:
+                break
+
+            if is_valid_subentry_title(pi):
+                prev_raw = lines[i - 1].strip() if i > 0 else ""
+                prev_plain = clean_plain_line(prev_raw)
+                is_para_start = (
+                    i == 0
+                    or not prev_raw
+                    or prev_raw.endswith(("。", "！", "？", "；"))
+                    or any(ch in prev_plain for ch in ("，", "。", "；"))
+                    or bool(NON_ENTRY_PREFIX_RE.match(prev_plain))
+                    or bool(NON_ENTRY_CONTENT_RE.search(prev_plain))
+                )
+                if is_para_start:
+                    found_idx = i
+                    found_title = pi
+                    break
+                else:
+                    # 可能是无句号的短风味行（上方还有真正的词条名，如 锐锋术 / 让武器变得锐利的法术），先暂存继续上溯一行
+                    if fallback_idx is None:
+                        fallback_idx = i
+                        fallback_title = pi
                     continue
-                non_empty_seen += 1
-                mp = PRICE_LINE_RE.match(pj)
-                if mp:
-                    found_price = mp.group(1).strip()
-                    break
-                if INLINE_TITLE_PRICE_RE.match(pj):
-                    break
-                if non_empty_seen >= 3:
-                    break
 
-            if found_price:
-                candidates.append((i, plain, found_price))
+            if is_intervening_meta_or_flavor(pi):
+                # 已经拿到标题候选后再遇到前一条目的尾部句/元数据，直接停止
+                if found_idx is not None or fallback_idx is not None:
+                    break
+                if not NON_ENTRY_PREFIX_RE.match(pi) and not NON_ENTRY_CONTENT_RE.search(pi):
+                    intervening_flavor_seen += 1
+                continue
+            break
 
+        if found_idx is None and fallback_idx is not None:
+            found_idx, found_title = fallback_idx, fallback_title
+
+        if found_idx is not None:
+            # 若找到的标题与当前页面节点名完全相同，归为页面自身价格而非子词条
+            if found_title.strip() == node.title.strip() and found_idx <= 2:
+                if not own_price_from_preamble:
+                    own_price_from_preamble = price_val
+            else:
+                candidates_by_idx[found_idx] = (found_title, price_val)
+                claimed_lines.add(found_idx)
+        else:
+            # 向上未找到独立子标题，且该价格行位于首个子词条之前（或页首附近），归为本页自身价格
+            first_cand = min(candidates_by_idx.keys()) if candidates_by_idx else n_lines
+            if not own_price_from_preamble and j < first_cand and j <= 12:
+                own_price_from_preamble = price_val
+
+    candidates = [(idx, ename, eprice) for idx, (ename, eprice) in sorted(candidates_by_idx.items())]
     is_bucket_title = bool(GRADE_BUCKET_RE.match(node.title))
-    # 当节点名本身就是分级桶（如 A级 / A级法术），哪怕里面只有 1 个词条也属于页内词条；
-    # 若节点名不是分级桶，则至少识别到 2 个独立词条（且第1个不是节点自身同名）才算多词条合集页
-    if not is_bucket_title:
-        filtered = [c for c in candidates if c[1] != node.title]
-        if len(candidates) < 2 or not filtered:
-            own_price = extract_single_node_price(lines, node.title)
-            return md_text, own_price, []
 
     if not candidates:
-        own_price = extract_single_node_price(lines, node.title)
+        own_price = own_price_from_preamble or extract_single_node_price(lines, node.title)
         return md_text, own_price, []
+
+    # 非分级桶页面：若仅识别到 1 个子词条，且本页既没有自身价格也不允许单内嵌子词条（如分支总则页），按单资源页处理
+    if not is_bucket_title and not allow_single_sub:
+        filtered = [c for c in candidates if c[1] != node.title]
+        if not filtered or (len(candidates) < 2 and not own_price_from_preamble):
+            own_price = own_price_from_preamble or extract_single_node_price(lines, node.title)
+            return md_text, own_price, []
+
+    # 提取本页首个子词条之前自带的价格（非分级桶页面，如 绝枪战士 / 凤凰 / 倍力丸）
+    own_price = ""
+    if not is_bucket_title:
+        first_idx = candidates[0][0]
+        own_price = own_price_from_preamble or extract_single_node_price(lines[:first_idx], node.title)
 
     # 将识别到的词条行提升为 Markdown 子标题（确保前后空行以符合 Markdown 规范）
     cand_map = {idx: (ename, eprice) for idx, ename, eprice in candidates}
@@ -517,7 +635,6 @@ def process_leaf_entries(
                 new_lines.append("")
             rel_offset = len(new_lines)
             plain_ln = clean_plain_line(raw_ln)
-            # 若原行是「迷宫术：A+4000」，保留完整信息或用词条名做标题
             heading_line = f"{sub_heading_prefix} {plain_ln}"
             new_lines.append(heading_line)
             new_lines.append("")
@@ -538,7 +655,7 @@ def process_leaf_entries(
                 search_from = k + 1
                 break
 
-    return out_md, "", sub_entries
+    return out_md, own_price, sub_entries
 
 
 # ---------------------------------------------------------------------------
@@ -637,7 +754,20 @@ def build_planned_docs(root: HHCNode) -> Tuple[List[PlannedDoc], List[CatalogIte
                     lines.append("*(暂无正文)*")
 
                 if subs:
+                    # 若非分级桶页面本身也有独立价格（如 绝枪战士 / 凤凰 / 倍力丸），同步索引父词条本身
+                    if top_sec != "基础规则" and own_price and not GRADE_BUCKET_RE.match(n.title):
+                        entries_in_doc += 1
+                        catalog.append(CatalogItem(
+                            name=n.title,
+                            top_section=top_sec,
+                            category_path=" > ".join(n.path_titles[:-1]),
+                            price=own_price,
+                            md_rel_path=doc.rel_path,
+                            line_no=n.target_line,
+                        ))
                     for se in subs:
+                        if se.name == n.title and own_price:
+                            continue
                         entries_in_doc += 1
                         catalog.append(CatalogItem(
                             name=se.name,
@@ -661,8 +791,36 @@ def build_planned_docs(root: HHCNode) -> Tuple[List[PlannedDoc], List[CatalogIte
                     entries_in_doc += 1
             else:
                 if n.body_md:
-                    lines.extend(n.body_md.split("\n"))
+                    processed_md, own_price, subs = process_leaf_entries(
+                        n.body_md, n, sub_hashes, allow_single_sub=True
+                    )
+                    n.own_price = own_price
+                    n.sub_entries = subs
+                    body_start_line = len(lines) + 1
+                    lines.extend(processed_md.split("\n"))
                     lines.append("")
+                    if top_sec != "基础规则" and own_price and not GRADE_BUCKET_RE.match(n.title):
+                        entries_in_doc += 1
+                        catalog.append(CatalogItem(
+                            name=n.title,
+                            top_section=top_sec,
+                            category_path=" > ".join(n.path_titles[:-1]),
+                            price=own_price,
+                            md_rel_path=doc.rel_path,
+                            line_no=n.target_line,
+                        ))
+                    for se in subs:
+                        if se.name == n.title and own_price:
+                            continue
+                        entries_in_doc += 1
+                        catalog.append(CatalogItem(
+                            name=se.name,
+                            top_section=top_sec,
+                            category_path=" > ".join(n.path_titles),
+                            price=se.price,
+                            md_rel_path=doc.rel_path,
+                            line_no=body_start_line + se.rel_line_offset,
+                        ))
                 for ch in n.children:
                     # 跳过完全无内容也无子节点的空占位符
                     if not ch.children and not ch.body_md:
@@ -676,8 +834,37 @@ def build_planned_docs(root: HHCNode) -> Tuple[List[PlannedDoc], List[CatalogIte
             lines.append(f"# {root_n.title}")
             lines.append("")
             if root_n.body_md:
-                lines.extend(root_n.body_md.split("\n"))
-            entries_in_doc = 1
+                processed_md, own_price, subs = process_leaf_entries(
+                    root_n.body_md, root_n, "##", allow_single_sub=True
+                )
+                root_n.own_price = own_price
+                root_n.sub_entries = subs
+                body_start_line = len(lines) + 1
+                lines.extend(processed_md.split("\n"))
+                if top_sec != "基础规则" and own_price and not GRADE_BUCKET_RE.match(root_n.title):
+                    entries_in_doc += 1
+                    catalog.append(CatalogItem(
+                        name=root_n.title,
+                        top_section=top_sec,
+                        category_path=" > ".join(root_n.path_titles[:-1]),
+                        price=own_price,
+                        md_rel_path=doc.rel_path,
+                        line_no=root_n.target_line,
+                    ))
+                for se in subs:
+                    if se.name == root_n.title and own_price:
+                        continue
+                    entries_in_doc += 1
+                    catalog.append(CatalogItem(
+                        name=se.name,
+                        top_section=top_sec,
+                        category_path=" > ".join(root_n.path_titles),
+                        price=se.price,
+                        md_rel_path=doc.rel_path,
+                        line_no=body_start_line + se.rel_line_offset,
+                    ))
+            if entries_in_doc == 0:
+                entries_in_doc = 1
         else:
             emit_subtree(root_n, 1)
 
